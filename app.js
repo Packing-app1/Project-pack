@@ -31,6 +31,89 @@ $('#photoInput').onchange=e=>{let f=e.target.files[0];if(!f)return;photoBlob=f;$
 $('#savePhoto').onclick=async()=>{if(!photoBlob)return;let id=await add('photos',{job:activeJob,stage:$('#photoStage').value,item:$('#photoItem').value?+$('#photoItem').value:null,crate:$('#photoCrate').value?+$('#photoCrate').value:null,blob:photoBlob,created:new Date().toISOString(),name:photoBlob.name||'inspection.jpg'});$('#photoDialog').close();toast('Photograph saved on tablet');if($('#jobDetail').classList.contains('hidden')===false)openJob(activeJob)};
 window.downloadPhoto=async id=>{let p=(await all('photos')).find(x=>x.id===id);let u=URL.createObjectURL(p.blob),a=document.createElement('a');a.href=u;a.download=p.name;a.click();URL.revokeObjectURL(u)};
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+
+const PACK_STORES=['jobs','units','chambers','items','crates','photos','snags','audit'];
+const zipTextEncoder=new TextEncoder();
+function zipU16(n){return [n&255,(n>>>8)&255]}
+function zipU32(n){return [n&255,(n>>>8)&255,(n>>>16)&255,(n>>>24)&255]}
+function zipJoin(parts){let len=parts.reduce((a,b)=>a+b.length,0),out=new Uint8Array(len),pos=0;for(const p of parts){out.set(p,pos);pos+=p.length}return out}
+function zipCrc32(bytes){let c=-1;for(const b of bytes){c^=b;for(let k=0;k<8;k++)c=(c>>>1)^((c&1)?0xEDB88320:0)}return (c^(-1))>>>0}
+function zipDosTime(){const d=new Date();return {t:(d.getHours()<<11)|(d.getMinutes()<<5)|(Math.floor(d.getSeconds()/2)),d:((Math.max(1980,d.getFullYear())-1980)<<9)|((d.getMonth()+1)<<5)|d.getDate()}}
+function createStoredZip(entries){
+ const locals=[],centrals=[],stamp=zipDosTime();let offset=0;
+ for(const entry of entries){
+  const name=zipTextEncoder.encode(entry.name),data=entry.bytes,crc=zipCrc32(data);
+  const local=zipJoin([new Uint8Array([0x50,0x4b,0x03,0x04,...zipU16(20),...zipU16(0),...zipU16(0),...zipU16(stamp.t),...zipU16(stamp.d),...zipU32(crc),...zipU32(data.length),...zipU32(data.length),...zipU16(name.length),...zipU16(0)]),name,data]);
+  locals.push(local);
+  const central=zipJoin([new Uint8Array([0x50,0x4b,0x01,0x02,...zipU16(20),...zipU16(20),...zipU16(0),...zipU16(0),...zipU16(stamp.t),...zipU16(stamp.d),...zipU32(crc),...zipU32(data.length),...zipU32(data.length),...zipU16(name.length),...zipU16(0),...zipU16(0),...zipU16(0),...zipU32(0),...zipU32(offset)]),name]);
+  centrals.push(central);offset+=local.length;
+ }
+ const body=zipJoin(locals),directory=zipJoin(centrals),n=entries.length;
+ const end=new Uint8Array([0x50,0x4b,0x05,0x06,...zipU16(0),...zipU16(0),...zipU16(n),...zipU16(n),...zipU32(directory.length),...zipU32(body.length),...zipU16(0)]);
+ return zipJoin([body,directory,end]);
+}
+async function downloadFileBlob(blob,name){
+ const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000);
+}
+$('#backupZipBtn').onclick=async()=>{
+ try{
+  toast('Preparing full backup…');
+  const stores={};
+  for(const s of PACK_STORES.filter(x=>x!=='photos'))stores[s]=await all(s);
+  const photos=await all('photos'),photoManifest=[],entries=[];
+  for(const p of photos){
+   if(!p.blob)continue;
+   const safe=String(p.name||('photo_'+p.id+'.jpg')).replace(/[^a-zA-Z0-9._-]/g,'_');
+   const path='photos/'+p.id+'_'+safe;
+   entries.push({name:path,bytes:new Uint8Array(await p.blob.arrayBuffer())});
+   photoManifest.push({id:p.id,path,mime:p.blob.type||'image/jpeg',name:p.name||safe,job:p.job,stage:p.stage,item:p.item??null,crate:p.crate??null,created:p.created||new Date().toISOString()});
+  }
+  const manifest={format:'Project PACK complete backup',version:2,created:new Date().toISOString(),stores,photos:photoManifest};
+  entries.unshift({name:'backup.json',bytes:zipTextEncoder.encode(JSON.stringify(manifest))});
+  const zip=createStoredZip(entries);
+  await downloadFileBlob(new Blob([zip],{type:'application/zip'}),'Project_PACK_Full_Backup_'+new Date().toISOString().slice(0,10)+'.zip');
+  toast('Complete ZIP backup downloaded');
+ }catch(err){console.error(err);toast('Backup failed: '+err.message)}
+};
+async function readStoredZip(file){
+ const bytes=new Uint8Array(await file.arrayBuffer()),view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ let end=-1;for(let p=Math.max(0,bytes.length-65557);p<=bytes.length-22;p++){if(view.getUint32(p,true)===0x06054b50)end=p}
+ if(end<0)throw new Error('ZIP directory not found');
+ const count=view.getUint16(end+10,true);let pos=view.getUint32(end+16,true);const files=new Map();
+ for(let i=0;i<count;i++){
+  if(view.getUint32(pos,true)!==0x02014b50)throw new Error('Invalid ZIP entry');
+  const method=view.getUint16(pos+10,true),size=view.getUint32(pos+24,true),nameLen=view.getUint16(pos+28,true),extraLen=view.getUint16(pos+30,true),commentLen=view.getUint16(pos+32,true),localOffset=view.getUint32(pos+42,true);
+  const name=new TextDecoder().decode(bytes.subarray(pos+46,pos+46+nameLen));
+  if(method!==0)throw new Error('Unsupported ZIP compression');
+  if(view.getUint32(localOffset,true)!==0x04034b50)throw new Error('Invalid ZIP local entry');
+  const localNameLen=view.getUint16(localOffset+26,true),localExtraLen=view.getUint16(localOffset+28,true),start=localOffset+30+localNameLen+localExtraLen;
+  files.set(name,bytes.slice(start,start+size));pos+=46+nameLen+extraLen+commentLen;
+ }
+ return files;
+}
+$('#restoreZipFile').onchange=async e=>{
+ const file=e.target.files[0];if(!file)return;
+ if(!confirm('Restore this complete backup? Records with matching IDs will be updated. Other existing records will be kept.')){e.target.value='';return}
+ try{
+  toast('Reading backup ZIP…');
+  const files=await readStoredZip(file),manifestBytes=files.get('backup.json');
+  if(!manifestBytes)throw new Error('backup.json is missing');
+  const manifest=JSON.parse(new TextDecoder().decode(manifestBytes));
+  if(manifest.format!=='Project PACK complete backup'||!manifest.stores)throw new Error('Not a Project PACK complete backup');
+  for(const [store,records] of Object.entries(manifest.stores)){
+   if(!PACK_STORES.includes(store)||store==='photos'||!Array.isArray(records))continue;
+   for(const record of records)await put(store,record);
+  }
+  for(const photo of (manifest.photos||[])){
+   const raw=files.get(photo.path);if(!raw)throw new Error('Missing photograph: '+photo.path);
+   const blob=new Blob([raw],{type:photo.mime||'image/jpeg'});
+   await put('photos',{id:photo.id,job:photo.job,stage:photo.stage,item:photo.item??null,crate:photo.crate??null,blob,created:photo.created||new Date().toISOString(),name:photo.name||'inspection.jpg'});
+  }
+  toast('Complete backup restored');showTab('jobs');
+ }catch(err){console.error(err);toast('Restore failed: '+err.message)}
+ finally{e.target.value=''}
+};
+
 $('#backupBtn').onclick=async()=>{let out={version:1,created:new Date().toISOString(),stores:{}};for(let s of ['jobs','units','chambers','items','crates','snags','audit'])out.stores[s]=await all(s);let photos=await all('photos');out.stores.photos=await Promise.all(photos.map(async p=>({...p,blobData:await blobToData(p.blob),blob:undefined})));let b=new Blob([JSON.stringify(out)],{type:'application/json'}),u=URL.createObjectURL(b),a=document.createElement('a');a.href=u;a.download='Project_PACK_Backup_'+new Date().toISOString().slice(0,10)+'.json';a.click();URL.revokeObjectURL(u);toast('Backup downloaded')};
 function blobToData(blob){return new Promise(r=>{let fr=new FileReader();fr.onload=()=>r(fr.result);fr.readAsDataURL(blob)})}
 $('#restoreFile').onchange=async e=>{let f=e.target.files[0];if(!f)return;try{let data=JSON.parse(await f.text());for(let [s,arr] of Object.entries(data.stores||{})){for(let x of arr){if(s==='photos'&&x.blobData){let res=await fetch(x.blobData);x.blob=await res.blob();delete x.blobData}await put(s,x)}}toast('Backup restored');showTab('jobs')}catch(err){toast('Restore failed: '+err.message)}};
